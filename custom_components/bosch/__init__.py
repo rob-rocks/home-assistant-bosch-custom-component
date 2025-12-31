@@ -5,7 +5,7 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import homeassistant.helpers.config_validation as cv
@@ -224,19 +224,22 @@ class BoschGatewayEntry:
         self._signal_registered = False
         self.supported_platforms = []
         self._update_lock = None
+        self._consecutive_failures = 0
+        self._last_reconnect_time: datetime | None = None
+        self._reconnecting = False
+        self._max_failures_before_reconnect = 3
+        self._min_reconnect_interval = timedelta(minutes=5)
 
     @property
     def device_id(self) -> str:
         return self.config_entry.entry_id
 
-    async def async_init(self) -> bool:
-        """Init async items in entry."""
+    def _create_gateway(self):
+        """Create a new gateway instance. Must be called from executor for XMPP."""
         import bosch_thermostat_client as bosch
 
-        _LOGGER.debug("Initializing Bosch integration.")
-        self._update_lock = asyncio.Lock()
         BoschGateway = bosch.gateway_chooser(device_type=self._device_type)
-        self.gateway = BoschGateway(
+        return BoschGateway(
             session=async_get_clientsession(self.hass, verify_ssl=False)
             if self._protocol == HTTP
             else None,
@@ -245,6 +248,100 @@ class BoschGatewayEntry:
             access_key=self._access_key,
             access_token=self._access_token,
         )
+
+    async def async_reconnect(self) -> bool:
+        """Attempt to reconnect to the Bosch gateway."""
+        now = datetime.now()
+
+        # Check cooldown period
+        if self._last_reconnect_time is not None:
+            time_since_last = now - self._last_reconnect_time
+            if time_since_last < self._min_reconnect_interval:
+                _LOGGER.debug(
+                    "Skipping reconnect, last attempt was %s ago (min interval: %s)",
+                    time_since_last,
+                    self._min_reconnect_interval,
+                )
+                return False
+
+        if self._reconnecting:
+            _LOGGER.debug("Reconnection already in progress")
+            return False
+
+        self._reconnecting = True
+        self._last_reconnect_time = now
+
+        try:
+            _LOGGER.warning("Attempting to reconnect to Bosch gateway at %s", self._host)
+
+            # Close existing connection
+            if self.gateway:
+                try:
+                    await self.gateway.close(force=True)
+                except Exception as err:
+                    _LOGGER.debug("Error closing old gateway connection: %s", err)
+
+            # Create new gateway instance in executor to avoid SSL blocking calls
+            if self._protocol != HTTP:
+                self.gateway = await self.hass.async_add_executor_job(
+                    self._create_gateway
+                )
+            else:
+                self.gateway = self._create_gateway()
+
+            # Test the connection
+            await self.gateway.check_connection()
+
+            # Update the gateway reference in hass.data
+            self.hass.data[DOMAIN][self.uuid][GATEWAY] = self.gateway
+
+            self._consecutive_failures = 0
+            _LOGGER.info("Successfully reconnected to Bosch gateway")
+            return True
+
+        except (DeviceException, EncryptionException, FirmwareException, UnknownDevice) as err:
+            _LOGGER.error("Failed to reconnect to Bosch gateway: %s", err)
+            return False
+        except Exception as err:
+            _LOGGER.error("Unexpected error during reconnection: %s", err)
+            return False
+        finally:
+            self._reconnecting = False
+
+    async def _handle_device_exception(self, err: DeviceException, context: str) -> bool:
+        """Handle DeviceException and attempt reconnection if needed.
+
+        Returns True if reconnection was attempted (caller should retry operation).
+        """
+        self._consecutive_failures += 1
+        _LOGGER.warning(
+            "%s failed (%d consecutive failures): %s",
+            context,
+            self._consecutive_failures,
+            err,
+        )
+
+        if self._consecutive_failures >= self._max_failures_before_reconnect:
+            _LOGGER.info(
+                "Max consecutive failures (%d) reached, attempting reconnection",
+                self._max_failures_before_reconnect,
+            )
+            return await self.async_reconnect()
+
+        return False
+
+    async def async_init(self) -> bool:
+        """Init async items in entry."""
+        _LOGGER.debug("Initializing Bosch integration.")
+        self._update_lock = asyncio.Lock()
+
+        # Create gateway in executor for non-HTTP to avoid SSL blocking calls
+        if self._protocol != HTTP:
+            self.gateway = await self.hass.async_add_executor_job(
+                self._create_gateway
+            )
+        else:
+            self.gateway = self._create_gateway()
 
         async def close_connection(event) -> None:
             """Close connection with server."""
@@ -365,13 +462,13 @@ class BoschGatewayEntry:
                     _LOGGER.debug("Updating component 1-hour Sensor by %s", id(self))
                     await entity.bosch_object.update(time=now)
                     updated = True
+                    # Reset failure counter on successful update
+                    self._consecutive_failures = 0
                     if entity.signal not in signals:
                         signals.append(entity.signal)
                 except DeviceException as err:
-                    _LOGGER.warning(
-                        "Bosch object of entity %s is no longer available. %s",
-                        entity.name,
-                        err,
+                    await self._handle_device_exception(
+                        err, f"Recording sensor {entity.name}"
                     )
 
         def rounder(t):
@@ -420,14 +517,14 @@ class BoschGatewayEntry:
                         )
                         await entity.bosch_object.update()
                         updated = True
+                        # Reset failure counter on successful update
+                        self._consecutive_failures = 0
                     except DeviceException as err:
-                        _LOGGER.warning(
-                            "Bosch object of entity %s is no longer available. %s",
-                            entity.name,
-                            err,
+                        await self._handle_device_exception(
+                            err, f"Update {component_type} {entity.name}"
                         )
             if updated:
-                _LOGGER.debug(f"Bosch {component_type   } entitites updated.")
+                _LOGGER.debug(f"Bosch {component_type} entitites updated.")
                 async_dispatcher_send(self.hass, SIGNALS[component_type])
                 return True
         return False
@@ -456,8 +553,12 @@ class BoschGatewayEntry:
         try:
             async with self._update_lock:
                 await self.gateway.check_firmware_validity()
+                # Reset failure counter on successful update
+                self._consecutive_failures = 0
         except FirmwareException as err:
             create_notification_firmware(hass=self.hass, msg=err)
+        except DeviceException as err:
+            await self._handle_device_exception(err, "Firmware refresh")
 
     async def make_rawscan(self, filename: str) -> dict:
         """Create rawscan from service."""
