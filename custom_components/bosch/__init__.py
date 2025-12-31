@@ -235,7 +235,7 @@ class BoschGatewayEntry:
         return self.config_entry.entry_id
 
     def _create_gateway(self):
-        """Create a new gateway instance. Must be called from executor for XMPP."""
+        """Create a new gateway instance."""
         import bosch_thermostat_client as bosch
 
         BoschGateway = bosch.gateway_chooser(device_type=self._device_type)
@@ -281,13 +281,8 @@ class BoschGatewayEntry:
                 except Exception as err:
                     _LOGGER.debug("Error closing old gateway connection: %s", err)
 
-            # Create new gateway instance in executor to avoid SSL blocking calls
-            if self._protocol != HTTP:
-                self.gateway = await self.hass.async_add_executor_job(
-                    self._create_gateway
-                )
-            else:
-                self.gateway = self._create_gateway()
+            # Create new gateway instance
+            self.gateway = self._create_gateway()
 
             # Test the connection
             await self.gateway.check_connection()
@@ -335,13 +330,9 @@ class BoschGatewayEntry:
         _LOGGER.debug("Initializing Bosch integration.")
         self._update_lock = asyncio.Lock()
 
-        # Create gateway in executor for non-HTTP to avoid SSL blocking calls
-        if self._protocol != HTTP:
-            self.gateway = await self.hass.async_add_executor_job(
-                self._create_gateway
-            )
-        else:
-            self.gateway = self._create_gateway()
+        # Create gateway instance (SSL blocking warning is acceptable,
+        # running in executor breaks XMPP initialization)
+        self.gateway = self._create_gateway()
 
         async def close_connection(event) -> None:
             """Close connection with server."""
